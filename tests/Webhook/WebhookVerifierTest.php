@@ -30,8 +30,8 @@ final class WebhookVerifierTest extends TestCase
             'account'       => '42',
             'orderSum'      => '100.00',
             'orderCurrency' => 'RUB',
-            // Fresh by default: the replay window is on out of the box, so a fixed date
-            // would make every webhook test start failing the moment it went stale.
+            // A current date keeps these fixtures valid whether or not a window is enabled;
+            // the freshness window itself is off by default and covered in WebhookReplayTest.
             'date'          => self::dateAt(time()),
             'payerSum'      => '100.00',
             'unitpayId'     => '999',

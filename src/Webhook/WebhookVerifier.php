@@ -19,9 +19,15 @@ use Unitpay\Signature\SignatureBuilder;
  * keep-fresh IP allowlist (refresh from the published feed, merchant additions,
  * effective union).
  *
- * The freshness check is what stops a captured webhook from being replayed indefinitely:
- * a signature proves a request was genuine once, not that it is genuine now. It is on by
- * default with a 300s window — see setWebhookTolerance().
+ * The freshness check is OFF by default (tolerance 0), and here is why. The `date` param is
+ * the moment the *payment was created*, not the moment the notification was sent: `check` and
+ * `pay` for one payment carry the identical `date`, and it does not advance when Unitpay
+ * re-sends a rejected notification. A live run on 2026-07-31 saw a genuine `pay` arrive 1445s
+ * after its `date` — a human was entering card details and passing 3-D Secure — so any tight
+ * window rejects real payments, and the worst outcome follows: the card is charged and the
+ * order never fulfils. Replay protection belongs on `unitpayId` deduplication, which a handler
+ * needs anyway. Call setWebhookTolerance(n) to opt back into a window only for flows with no
+ * human step (e.g. server-to-server recurring charges).
  */
 class WebhookVerifier
 {
@@ -40,8 +46,12 @@ class WebhookVerifier
      */
     private const WEBHOOK_TIMEZONE = '+03:00';
 
-    /** Default replay window, in seconds. Matches what Stripe uses. */
-    private const DEFAULT_TOLERANCE = 300;
+    /**
+     * Default replay window, in seconds. 0 means the freshness check is off — see the class
+     * docblock: the webhook `date` is the payment-creation moment, so a human-paced flow
+     * exceeds any tight window and a non-zero default rejects genuine payments.
+     */
+    private const DEFAULT_TOLERANCE = 0;
 
     private ?string $secretKey;
     private SignatureBuilder $signature;
@@ -165,11 +175,15 @@ class WebhookVerifier
 
     /**
      * Sets how far the webhook's `date` may be from this server's clock, in seconds.
-     * Defaults to 300. Pass 0 to disable the check — a webhook then stays replayable for
-     * as long as its signature is valid, which is forever.
+     * Defaults to 0 (the check is off) — read the class docblock before turning it on:
+     * `date` is the payment-creation moment, so any window a payer can outlast (card entry,
+     * 3-D Secure) rejects a genuine `pay` and the card is charged while the order never
+     * fulfils. Deduplicate on `unitpayId` for replay protection instead.
      *
-     * Raise it if your handler sits behind a queue that can hold a webhook for minutes,
-     * or if the server clock is not synchronised. Both are better fixed than tolerated.
+     * A non-zero tolerance is only safe for flows with no human step — e.g. verifying the
+     * webhook of a server-to-server recurring charge. Even then, a queue that holds a webhook
+     * for minutes or an unsynchronised server clock will trip it; both are better fixed than
+     * tolerated. Pass 0 to keep it off.
      *
      * @throws UnitpayValidationException on a negative value
      */
