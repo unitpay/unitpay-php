@@ -25,7 +25,7 @@ jobs:
     name: GitHub release & Packagist
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           # Full history: the release step compares this tag against every other
           # one to decide whether it is really the newest version.
