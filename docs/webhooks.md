@@ -121,17 +121,24 @@ cache_set('unitpay_ips', $ips);
 
 ## Replay protection
 
-A signature proves a webhook was genuine when it was sent, not that it is genuine now:
-without a freshness check, anyone who captures one request can resend it forever.
+A signature proves a webhook was genuine when it was sent, not that it is genuine now: a
+captured request can be resent. The right defence is to **deduplicate on `unitpayId`** —
+process each payment once and ignore repeats — which a correct handler needs anyway.
 
-`checkHandlerRequest()` therefore also verifies that `params[date]` is within **300
-seconds** of your server clock, and throws `UnitpayReplayException` when it is not. That
-exception extends `UnitpaySignatureException`, so a handler that already rejects on a bad
-signature rejects a replay unchanged.
+The SDK also offers an optional freshness check on `params[date]`, but it is **off by
+default** (tolerance `0`), and deliberately so. `date` is the moment the *payment was
+created*, not the moment the notification was sent: `check` and `pay` for one payment carry
+the identical `date`, and it does not advance when Unitpay re-sends. A payer who spends a
+few minutes on card entry and 3-D Secure makes the genuine `pay` arrive long after its
+`date` — a live run saw **1445 seconds** — so any tight window rejects real payments while
+the card is charged. Enable it with `setWebhookTolerance(n)` **only** for flows with no
+human step (e.g. verifying a server-to-server recurring charge); when on, it throws
+`UnitpayReplayException` (which extends `UnitpaySignatureException`, so an existing
+bad-signature handler rejects a replay unchanged).
 
-The order of checks is signature → freshness → source IP. Freshness runs after the
-signature deliberately: an unsigned payload must not be usable to probe how far your clock
-is off.
+The order of checks is signature → freshness → source IP. Freshness, when enabled, runs
+after the signature deliberately: an unsigned payload must not be usable to probe how far
+your clock is off.
 
 **Timezone.** Unitpay sends `date` as Moscow time (`Y-m-d H:i:s`, UTC+3). The SDK parses it
 against that fixed offset, never with `strtotime()` — which would resolve it against the
@@ -140,8 +147,8 @@ times the window. Your server timezone does not matter; your server **clock** do
 NTP.
 
 ```php
-$unitpay->webhook()->setWebhookTolerance(900); // 15 minutes, e.g. behind a slow queue
-$unitpay->webhook()->setWebhookTolerance(0);   // off — a captured webhook replays forever
+$unitpay->webhook()->setWebhookTolerance(0);   // the default — off; dedupe on unitpayId instead
+$unitpay->webhook()->setWebhookTolerance(900); // opt in to a 15-minute window (no-human-step flows only)
 ```
 
 A webhook that carries no `date` is accepted rather than refused. The field is part of the

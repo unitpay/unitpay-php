@@ -14,18 +14,27 @@ use Unitpay\Webhook\WebhookVerifier;
 /**
  * The replay window.
  *
- * A signature alone says a webhook was genuine once, not that it is genuine now: a
- * captured request replays forever. `params[date]` is inside the signed payload, so its
- * timestamp cannot be forged, which is what makes a freshness check worth anything here.
+ * The window is OFF by default (tolerance 0) — see WebhookVerifier's class docblock. The webhook
+ * `date` is the payment-creation moment, not the send moment, so a payer who takes minutes (card
+ * entry, 3-D Secure) makes a genuine `pay` arrive far past any tight window; a non-zero default
+ * therefore rejects real payments while the card is charged. Replay protection belongs on
+ * `unitpayId` deduplication instead. This live-confirmed regression (2026-07-31) is pinned below.
  *
- * The clock is frozen rather than real, so the boundary can be probed exactly instead of
- * "within a second or so".
+ * The window still works when a merchant opts in via setWebhookTolerance(n) — for flows with no
+ * human step — so its mechanics are exercised here with the tolerance set explicitly. `params[date]`
+ * is inside the signed payload, so its timestamp cannot be forged, which is what makes the check
+ * worth anything when enabled.
+ *
+ * The clock is frozen rather than real, so the boundary can be probed exactly.
  */
 final class WebhookReplayTest extends TestCase
 {
     private const SECRET = 'secret';
     private const ALLOWED_IP = '31.186.100.49';
     private const NOW = 1785000000;
+
+    /** The window a merchant opts into for the mechanics tests below. */
+    private const WINDOW = 300;
 
     /**
      * @param array<string, mixed> $overrides
@@ -62,9 +71,51 @@ final class WebhookReplayTest extends TestCase
         return $verifier->freezeAt(self::NOW);
     }
 
+    /**
+     * The verifier with the freshness window explicitly opted into — for the mechanics tests.
+     *
+     * @param array{method: string, params: array<string, mixed>} $request
+     */
+    private function verifierWithWindow(array $request): FrozenClockWebhookVerifier
+    {
+        $verifier = $this->verifier($request);
+        $verifier->setWebhookTolerance(self::WINDOW);
+
+        return $verifier;
+    }
+
+    // --- Default behaviour: the window is off (the live-confirmed regression) ---
+
+    /**
+     * The bug this change exists to prevent. A genuine `pay` arrived 1445s after its `date`
+     * (a human passing 3-D Secure) on 2026-07-31; the old 300s default rejected it, charging the
+     * card while the order never fulfilled. By default the SDK must now accept it.
+     */
+    public function testByDefaultAGenuineButStalePayIsAccepted(): void
+    {
+        $this->assertTrue($this->verifier($this->requestAt(self::NOW - 1445))->checkHandlerRequest());
+    }
+
+    /** The default is 0: even a day-old signed webhook passes without an explicit window. */
+    public function testTheDefaultToleranceIsOff(): void
+    {
+        $this->assertTrue($this->verifier($this->requestAt(self::NOW - 86400))->checkHandlerRequest());
+    }
+
+    /** Opting into the old 300s window still rejects that same 1445s-old `pay` — the mechanics work. */
+    public function testOptingIntoAWindowRejectsTheStalePay(): void
+    {
+        $this->expectException(UnitpayReplayException::class);
+        $this->expectExceptionMessage('outside the 300s tolerance window');
+
+        $this->verifierWithWindow($this->requestAt(self::NOW - 1445))->checkHandlerRequest();
+    }
+
+    // --- Window mechanics, with the tolerance explicitly opted into ---
+
     public function testAFreshWebhookPasses(): void
     {
-        $this->assertTrue($this->verifier($this->requestAt(self::NOW))->checkHandlerRequest());
+        $this->assertTrue($this->verifierWithWindow($this->requestAt(self::NOW))->checkHandlerRequest());
     }
 
     public function testAWebhookFromTenMinutesAgoIsRejected(): void
@@ -72,7 +123,7 @@ final class WebhookReplayTest extends TestCase
         $this->expectException(UnitpayReplayException::class);
         $this->expectExceptionMessage('outside the 300s tolerance window');
 
-        $this->verifier($this->requestAt(self::NOW - 600))->checkHandlerRequest();
+        $this->verifierWithWindow($this->requestAt(self::NOW - 600))->checkHandlerRequest();
     }
 
     /** Clock skew cuts both ways: a timestamp from the future is just as untrustworthy. */
@@ -80,7 +131,7 @@ final class WebhookReplayTest extends TestCase
     {
         $this->expectException(UnitpayReplayException::class);
 
-        $this->verifier($this->requestAt(self::NOW + 600))->checkHandlerRequest();
+        $this->verifierWithWindow($this->requestAt(self::NOW + 600))->checkHandlerRequest();
     }
 
     /**
@@ -88,7 +139,7 @@ final class WebhookReplayTest extends TestCase
      */
     public function testTheBoundaryIsInclusive(int $offset): void
     {
-        $this->assertTrue($this->verifier($this->requestAt(self::NOW + $offset))->checkHandlerRequest());
+        $this->assertTrue($this->verifierWithWindow($this->requestAt(self::NOW + $offset))->checkHandlerRequest());
     }
 
     /** @return array<string, array{int}> */
@@ -107,7 +158,7 @@ final class WebhookReplayTest extends TestCase
     {
         $this->expectException(UnitpayReplayException::class);
 
-        $this->verifier($this->requestAt(self::NOW + $offset))->checkHandlerRequest();
+        $this->verifierWithWindow($this->requestAt(self::NOW + $offset))->checkHandlerRequest();
     }
 
     /** @return array<string, array{int}> */
@@ -121,7 +172,7 @@ final class WebhookReplayTest extends TestCase
 
     public function testToleranceZeroDisablesTheCheck(): void
     {
-        $verifier = $this->verifier($this->requestAt(self::NOW - 86400))->setWebhookTolerance(0);
+        $verifier = $this->verifierWithWindow($this->requestAt(self::NOW - 86400))->setWebhookTolerance(0);
 
         $this->assertTrue($verifier->checkHandlerRequest());
     }
@@ -143,15 +194,24 @@ final class WebhookReplayTest extends TestCase
 
     /**
      * A date the SDK cannot parse is a failed freshness check, not something to wave
-     * through — otherwise garbage in the field would silently disable the window.
+     * through — otherwise garbage in the field would silently disable the window. Only
+     * meaningful when a window is enabled; with the default off, the field is not read.
      *
      * @dataProvider malformedDates
      */
-    public function testAMalformedDateIsRejected(string $date): void
+    public function testAMalformedDateIsRejectedWhenTheWindowIsOn(string $date): void
     {
         $this->expectException(UnitpayReplayException::class);
 
-        $this->verifier($this->requestAt(self::NOW, 'pay', ['date' => $date]))->checkHandlerRequest();
+        $this->verifierWithWindow($this->requestAt(self::NOW, 'pay', ['date' => $date]))->checkHandlerRequest();
+    }
+
+    /** With the window off (the default), a malformed date is not read and does not reject. */
+    public function testAMalformedDateIsIgnoredWhenTheWindowIsOff(): void
+    {
+        $this->assertTrue(
+            $this->verifier($this->requestAt(self::NOW, 'pay', ['date' => 'not-a-date']))->checkHandlerRequest()
+        );
     }
 
     /** @return array<string, array{string}> */
@@ -178,7 +238,7 @@ final class WebhookReplayTest extends TestCase
         date_default_timezone_set($timezone);
 
         try {
-            $this->assertTrue($this->verifier($this->requestAt(self::NOW))->checkHandlerRequest());
+            $this->assertTrue($this->verifierWithWindow($this->requestAt(self::NOW))->checkHandlerRequest());
         } finally {
             date_default_timezone_set($original);
         }
@@ -207,7 +267,7 @@ final class WebhookReplayTest extends TestCase
         $this->expectException(UnitpaySignatureException::class);
         $this->expectExceptionMessage('Wrong signature');
 
-        $this->verifier($request)->checkHandlerRequest();
+        $this->verifierWithWindow($request)->checkHandlerRequest();
     }
 
     /**
@@ -222,18 +282,18 @@ final class WebhookReplayTest extends TestCase
         $params = ['account' => '42', 'orderSum' => '100.00', 'unitpayId' => '999'];
         $params['signature'] = (new SignatureBuilder())->build($params, self::SECRET, 'pay');
 
-        $this->assertTrue($this->verifier(['method' => 'pay', 'params' => $params])->checkHandlerRequest());
+        $this->assertTrue($this->verifierWithWindow(['method' => 'pay', 'params' => $params])->checkHandlerRequest());
     }
 
-    /** The window applies to every inbound method, not only to `pay`. */
+    /** The window, once enabled, applies to every inbound method, not only to `pay`. */
     public function testTheWindowAppliesToEveryInboundMethod(): void
     {
         foreach (['check', 'pay', 'preauth', 'error'] as $method) {
-            $fresh = $this->verifier($this->requestAt(self::NOW, $method));
+            $fresh = $this->verifierWithWindow($this->requestAt(self::NOW, $method));
             $this->assertTrue($fresh->checkHandlerRequest(), $method . ' should pass when fresh');
 
             try {
-                $this->verifier($this->requestAt(self::NOW - 3600, $method))->checkHandlerRequest();
+                $this->verifierWithWindow($this->requestAt(self::NOW - 3600, $method))->checkHandlerRequest();
                 $this->fail($method . ' should be rejected when stale');
             } catch (UnitpayReplayException $e) {
                 $this->addToAssertionCount(1);
@@ -245,7 +305,7 @@ final class WebhookReplayTest extends TestCase
     public function testReplayExceptionIsCaughtBySignatureExceptionHandlers(): void
     {
         try {
-            $this->verifier($this->requestAt(self::NOW - 600))->checkHandlerRequest();
+            $this->verifierWithWindow($this->requestAt(self::NOW - 600))->checkHandlerRequest();
             $this->fail('expected a replay exception');
         } catch (UnitpaySignatureException $e) {
             $this->assertInstanceOf(UnitpayReplayException::class, $e);

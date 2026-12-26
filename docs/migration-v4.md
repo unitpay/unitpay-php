@@ -126,6 +126,13 @@ and dumped verbatim by `getTrace()` when that is switched off. This is not new i
 
 ## 3. Webhooks: the replay window
 
+> **Superseded in 4.0.1.** The freshness window shipped in 4.0.0 **on by default (300 s)**,
+> which a live run proved rejects genuine payments — the `date` is the payment-creation
+> moment, so a payer taking minutes on 3-D Secure trips it. As of 4.0.1 the check is **off
+> by default**; deduplicate on `unitpayId` and opt into a window only for no-human-step
+> flows. See [Replay protection](webhooks.md#replay-protection). The rest of this section
+> describes the 4.0.0 behaviour for historical reference.
+
 `checkHandlerRequest()` now also checks that `params[date]` is within **300 seconds** of
 your server clock, and throws `UnitpayReplayException` when it is not. Without it a
 captured webhook stays replayable for as long as the secret key lives — the signature says

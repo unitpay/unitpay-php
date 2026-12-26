@@ -1,5 +1,11 @@
 # Changelog
 
+### v4.0.1 — 2026-12-26
+
+**Fixed.**
+
+* **The webhook freshness check rejected genuine `pay` notifications, and now defaults to off.** `WebhookVerifier` shipped in 4.0.0 with a 300 s replay window on by default, but `params[date]` is the moment the *payment was created*, not the moment the notification was sent: `check` and `pay` for one payment carry the identical `date`, and it does not advance when Unitpay re-sends. A live run against a real project on 2026-07-31 confirmed the failure — a genuine `pay` arrived **1445 s** after its `date` because a human was entering card details and passing 3-D Secure, and the 300 s default threw `UnitpayReplayException`, so the card charged and the order would never fulfil. Signature and source IP were both fine; only the window rejected it. **Behaviour change:** `DEFAULT_TOLERANCE` is now `0` (the check is off). Deduplicate on `unitpayId` for replay protection — a correct handler needs that anyway — and call `setWebhookTolerance(n)` to opt a window back in only for flows with no human step (e.g. a server-to-server recurring charge). Verified live and pinned by `WebhookReplayTest`
+
 ### v4.0.0 — 2026-07-30
 
 **Breaking release.** The transport contract changed: `Unitpay\Http\TransportInterface` now returns a `Response` object instead of `string|false`, and inbound webhooks older than the tolerance window are rejected. If you implement your own transport, see [docs/migration-v4.md](docs/migration-v4.md); if you only use the SDK's own transport, the upgrade is a version bump.
